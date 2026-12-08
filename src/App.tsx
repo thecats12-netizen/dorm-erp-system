@@ -169,7 +169,7 @@ import {
 } from "./constants/systemSettings";
 import { TABLE_TYPE_BY_TAB } from "./constants/excelHeaders";
 import { formatDong, formatRoomHo, stripDongHoSuffix } from "./utils/formatUtils";
-import { normText, normSite, normGender, normDong, normRoomHo, normBuilding, makeDormMatchKey } from "./utils/dormMatch";
+import { normText, normSite, normGender, normDong, normRoomHo, normBuilding, makeDormMatchKey, makeOperationalDormKey, isMatchableOperationalDormKey } from "./utils/dormMatch";
 import {
   formatActionLabel,
   formatAuditTarget,
@@ -634,6 +634,10 @@ function recordDormKey(x: { site?: string; buildingName?: string; dong?: string;
 // 로드(fetch)·저장(Supabase/localStorage)·Realtime 수신 시 공통 적용. 기존 정상 데이터는 보존.
 // ============================================================================
 const hasText = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
+// 지역(site) 화면 표시 전용: NULL/undefined/빈값/공백 → "지역 미지정". 값이 있으면 원본 그대로(정상 데이터 무변경).
+//  표시만 바꾼다 — 매칭/필터/저장/범위 판정에는 사용하지 않으며, 미지정 데이터를 임의 지역으로 배정하지 않는다.
+const SITE_UNASSIGNED_LABEL = "지역 미지정";
+const displaySite = (v: unknown): string => (v == null || String(v).trim() === "" ? SITE_UNASSIGNED_LABEL : String(v));
 // ============================================================================
 // [대표 계약(canonical) 선택 helper] — 동일 객실키(getDormKey)의 중복 dormContracts 중
 //   화면 대표(operationalDorms)와 "일괄 정원 설정" 수정 대상이 반드시 같은 1건이 되도록 공통화.
@@ -3709,7 +3713,9 @@ export default function App() {
                 // [3] 조회 실패(타임아웃 등)로 빈 배열이 와도 기존 목록을 비우지 않음(보였다 안 보였다 방지).
                 //     단 실제로 0건이었을 수도 있으나, 직전에 데이터가 있었다면 유지하는 편이 안전(다음 정상 로드/Realtime 로 갱신).
                 if (dCleaning.length === 0 && prevReports.length > 0) {
-                  console.warn("[청소보고서] 로드 결과 0건 — 조회 실패 가능성, 기존 목록 유지");
+                  // 초기 로딩은 설계상 cleaning_reports 를 조회하지 않음(loadOperationalModule: cleaningReports: []).
+                  // 실제 조회는 청소관리 진입 시 loadCleaningReports() 가 수행 → 여기의 0건은 조회 실패가 아님.
+                  console.info("[청소보고서] 초기 로딩 대상 아님(지연 조회) — 캐시된 기존 목록 유지:", prevReports.length);
                   return prevReports;
                 }
                 const prevById = new Map(prevReports.map((r) => [r.id, r]));
@@ -7012,7 +7018,7 @@ export default function App() {
     if (!dormId) return "-";
     const d = operationalDorms.find((x) => x.id === dormId) || dorms.find((x) => x.id === dormId);
     if (!d) return "-";
-    return `${d.site} ${d.buildingName} ${formatDong(d.dong)}-${formatRoomHo(d.roomHo)}`.replace(/\s+/g, " ").trim();
+    return `${displaySite(d.site)} ${d.buildingName} ${formatDong(d.dong)}-${formatRoomHo(d.roomHo)}`.replace(/\s+/g, " ").trim();
   };
 
   // 정산: 선택 연/월 기준 실제 거주자 판정(상단 KPI·카드·상세·Excel 공통).
@@ -7717,7 +7723,7 @@ export default function App() {
       .map((h) => ({
         id: `unassigned-${h.id}`, category: "미배정", level: "정보" as const,
         title: `미배정 신입사원: ${h.name}`,
-        detail: `${h.site} · ${h.department || "-"} · 예상입실 ${formatDateOnly(h.expectedMoveInDate) || "-"}`,
+        detail: `${displaySite(h.site)} · ${h.department || "-"} · 예상입실 ${formatDateOnly(h.expectedMoveInDate) || "-"}`,
         date: formatDateOnly(h.expectedMoveInDate) || formatDateOnly(h.createdAt) || notifTodayStr,
       }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -8388,9 +8394,26 @@ export default function App() {
       );
     });
     } catch (error) {
-      // 필터 중 예외가 나도 화면이 하얗게 죽지 않도록: 원본 목록을 그대로 표시(삭제된 항목만 제외).
-      console.warn("[청소관리 필터 오류] 원본 목록 표시로 대체:", error);
-      return scopedCleaningReports.filter((r) => !r.isDeleted);
+      // 필터 중 예외가 나도 화면이 중단되지 않도록 하되, 권한 범위는 fail-closed 로 유지:
+      //  검색/기간 필터만 생략하고 조회 권한 조건(id 비교만 사용)은 그대로 적용. 권한 판정마저 실패하면 빈 목록.
+      console.warn("[청소관리 필터 오류] 권한 범위 내 목록으로 대체:", error);
+      try {
+        const isReporter = currentUser?.role === "maintenance_reporter";
+        return scopedCleaningReports.filter((r) => {
+          if (r.isDeleted) return false;
+          if (isReporter) {
+            return (
+              r.reporterUserId === currentUser?.id ||
+              (r.dormId === currentUser?.dormId &&
+                (r.managerName === currentUser?.displayName || r.managerUserId === currentUser?.id))
+            );
+          }
+          return currentUser?.role === "admin" || r.reporterUserId === currentUser?.id || r.managerUserId === currentUser?.id;
+        });
+      } catch (permissionError) {
+        console.warn("[청소관리 필터 오류] 권한 판정 실패 — 목록 비표시(fail-closed):", permissionError);
+        return [];
+      }
     }
   }, [scopedCleaningReports, cleaningYear, cleaningMonth, cleaningDormSiteFilter, cleaningDormSearch, cleaningManagerFilter, cleaningStatusFilter, selectedCleaningDormId, users, currentUser]);
 
@@ -8434,8 +8457,15 @@ export default function App() {
     return { start, end };
   };
 
-  function matchDormKey(site: string, buildingName: string, dong: string, roomHo: string) {
-    return `${site.trim().toLowerCase()}|${buildingName.trim().toLowerCase()}|${stripDongHoSuffix(dong).toLowerCase()}|${stripDongHoSuffix(roomHo).toLowerCase()}`;
+  // null-safe(DB nullable site 등) — 규칙은 기존과 동일(utils/dormMatch.makeOperationalDormKey).
+  function matchDormKey(site: unknown, buildingName: unknown, dong: unknown, roomHo: unknown) {
+    return makeOperationalDormKey(site, buildingName, dong, roomHo);
+  }
+  // 두 레코드가 같은 객실인지(키 기준). 어느 한쪽이라도 건물명이 없으면 false — 빈 키 오매칭 방지.
+  type DormKeyParts = { site?: unknown; buildingName?: unknown; dong?: unknown; roomHo?: unknown };
+  function isSameOperationalDormKey(a: DormKeyParts, b: DormKeyParts) {
+    if (!isMatchableOperationalDormKey(a.buildingName) || !isMatchableOperationalDormKey(b.buildingName)) return false;
+    return matchDormKey(a.site, a.buildingName, a.dong, a.roomHo) === matchDormKey(b.site, b.buildingName, b.dong, b.roomHo);
   }
 
   function findOperationalDormByKey(
@@ -8444,10 +8474,13 @@ export default function App() {
     dong: string,
     roomHo: string
   ): OperationalDorm | undefined {
+    // 건물명이 없는 무효 키는 매칭하지 않음(빈 키끼리 다른 기숙사로 오매칭 방지).
+    if (!isMatchableOperationalDormKey(buildingName)) return undefined;
+    const targetKey = matchDormKey(site, buildingName, dong, roomHo);
     return operationalDorms.find(
       (d) =>
-        matchDormKey(d.site, d.buildingName, d.dong, d.roomHo) ===
-        matchDormKey(site, buildingName, dong, roomHo)
+        isMatchableOperationalDormKey(d.buildingName) &&
+        matchDormKey(d.site, d.buildingName, d.dong, d.roomHo) === targetKey
     );
   }
 
@@ -8496,6 +8529,7 @@ export default function App() {
     const effMonth = String(cleaningWeekBase.month);
     const range = getWeekRange(effYear, effMonth, weekNo);
     const dormKey = matchDormKey(dorm.site, dorm.buildingName, dorm.dong, dorm.roomHo);
+    const dormKeyMatchable = isMatchableOperationalDormKey(dorm.buildingName);
     const reports = cleaningReports.filter((report) => {
       if (report.isDeleted || report.isPermanentDeleted) return false;
       if (report.parentReportId) return false; // 보완 보고서 제외 → 기존 주차 상태 표시 불변(원본만 반영)
@@ -8503,8 +8537,11 @@ export default function App() {
       if (!reportDate) return false;
       if (reportDate < range.start || reportDate > range.end) return false;
       // 월~일 사이 보고서가 있으면(주말 포함, 승인 전이라도) 보고로 인정 → 미보고/벌점 제외.
+      if (report.dormId && report.dormId === dorm.id) return true;
+      // 키 매칭은 양쪽 모두 건물명이 있는 유효 키일 때만(빈 키 오매칭 방지).
+      if (!dormKeyMatchable || !isMatchableOperationalDormKey(report.buildingName)) return false;
       const reportKey = matchDormKey(report.site, report.buildingName, report.dong, report.roomHo);
-      return report.dormId === dorm.id || reportKey === dormKey;
+      return reportKey === dormKey;
     });
 
     if (reports.length === 0) {
@@ -8584,10 +8621,9 @@ export default function App() {
 
   // 청소 대상 기숙사 실무 요약: 청소담당자/최근 청소일/사진 수 + 다음 점검 필요 여부.
   const getDormCleaningSummary = (dorm: Dorm) => {
-    const dormKey = matchDormKey(dorm.site, dorm.buildingName, dorm.dong, dorm.roomHo);
     const reports = cleaningReports
       .filter((r) => !r.isDeleted && !r.isPermanentDeleted)
-      .filter((r) => r.dormId === dorm.id || matchDormKey(r.site, r.buildingName, r.dong, r.roomHo) === dormKey)
+      .filter((r) => r.dormId === dorm.id || isSameOperationalDormKey(r, dorm))
       .sort((a, b) => (parseSafeDate(b.reportDate)?.getTime() || 0) - (parseSafeDate(a.reportDate)?.getTime() || 0));
     const latest = reports[0] || null;
     const cleanerName = latest ? getUserDisplayName(latest.cleanerName || "") || "-" : "-";
@@ -9639,7 +9675,7 @@ export default function App() {
       const due = d.contractEnd;
       const days = daysDiff(due);
       if (due && days >= 0 && days <= 30) {
-        items.push({ id: d.id, title: "계약 만료 예정", detail: `${d.site} ${d.buildingName} ${formatDong(d.dong)} ${formatRoomHo(d.roomHo)}`, when: `D-${days}`, type: "contract" });
+        items.push({ id: d.id, title: "계약 만료 예정", detail: `${displaySite(d.site)} ${d.buildingName} ${formatDong(d.dong)} ${formatRoomHo(d.roomHo)}`, when: `D-${days}`, type: "contract" });
       }
     });
     scopedDefects.filter((d) => d.defectStatus !== "완료").forEach((d) => {
@@ -10006,7 +10042,7 @@ export default function App() {
     for (const d of scopedOperationalDorms) {
       if (out.length >= 60) break;
       if (hit(d.buildingName, d.address, d.dong, d.roomHo, d.site))
-        out.push({ key: `dorm-${d.id}`, category: "기숙사", label: `${d.buildingName} ${dh(d.dong, d.roomHo)}`, sub: `${d.site} · ${d.address}`, tab: "dorms" });
+        out.push({ key: `dorm-${d.id}`, category: "기숙사", label: `${d.buildingName} ${dh(d.dong, d.roomHo)}`, sub: `${displaySite(d.site)} · ${d.address}`, tab: "dorms" });
     }
     // 입주자
     for (const o of scopedNormalizedOccupants) {
@@ -10019,14 +10055,14 @@ export default function App() {
       if (c.isDeleted) continue;
       if (allowedDormKeySet && !allowedDormKeySet.has(getDormKey(c.site, c.buildingName, c.dong, c.roomHo))) continue;
       if (hit(c.buildingName, c.address, c.landlordName, c.realEstateName, c.dong, c.roomHo))
-        out.push({ key: `dc-${c.id}`, category: "신규계약", label: `${c.buildingName} ${dh(c.dong, c.roomHo)}`, sub: `${c.site} · ${c.contractStatus}`, tab: "dormContracts" });
+        out.push({ key: `dc-${c.id}`, category: "신규계약", label: `${c.buildingName} ${dh(c.dong, c.roomHo)}`, sub: `${displaySite(c.site)} · ${c.contractStatus}`, tab: "dormContracts" });
     }
     // 신입사원 (dormId 기준 canNewHire, 미배정/범위 밖 제외)
     for (const h of newHires) {
       if (h.isDeleted) continue;
       if (!dataScope.canNewHire({ dormId: h.dormId, site: h.site, gender: h.gender })) continue;
       if (hit(h.name, h.phone, h.department))
-        out.push({ key: `nh-${h.id}`, category: "신입사원", label: h.name, sub: `${h.site} · ${h.department || "-"} · ${getNewHireStatus(h)}`, tab: "newHires" });
+        out.push({ key: `nh-${h.id}`, category: "신입사원", label: h.name, sub: `${displaySite(h.site)} · ${h.department || "-"} · ${getNewHireStatus(h)}`, tab: "newHires" });
     }
     // 청소관리
     for (const r of scopedCleaningReports) {
@@ -10915,7 +10951,8 @@ export default function App() {
   const saveDefect = () => {
     if (!canFileDefect(currentUser)) return;
     if (heicConverting) { void appAlert("사진 변환 중", "HEIC 사진을 변환하는 중입니다. 잠시 후 다시 저장해주세요."); return; }
-    if (!defectForm.site.trim() || !defectForm.buildingName.trim() || !defectForm.dong.trim() || !defectForm.ho.trim() || !defectForm.requestText.trim()) {
+    // hasText = 문자열 && trim()!=="" (기존 판정과 동일) + NULL(지역 미지정 기존 하자) 시 TypeError 대신 필수값 안내.
+    if (!hasText(defectForm.site) || !hasText(defectForm.buildingName) || !hasText(defectForm.dong) || !hasText(defectForm.ho) || !hasText(defectForm.requestText)) {
       void appAlert("알림", "필수 항목을 모두 입력하세요. (지역, 기숙사, 동/호, 요청 내용을 확인하세요.)");
       return;
     }
@@ -14538,9 +14575,7 @@ const exportDormSummaryExcel = () => {
     }).length;
     const latestCleaning = cleaningReports
       .filter((report) =>
-        report.dormId === dorm.id ||
-        matchDormKey(report.site, report.buildingName, report.dong, report.roomHo) ===
-          matchDormKey(dorm.site, dorm.buildingName, dorm.dong, dorm.roomHo)
+        report.dormId === dorm.id || isSameOperationalDormKey(report, dorm)
       )
       .sort((a, b) => new Date(b.reportDate).valueOf() - new Date(a.reportDate).valueOf())[0];
     const cleaningStatus = latestCleaning?.cleanStatus || "미확인";
@@ -14718,7 +14753,7 @@ const exportDormSettlementExcel = (dorm: OperationalDorm) => {
     XLSX.utils.book_append_sheet(workbook, itemWorksheet, "정산 항목");
   }
 
-  const fileName = `정산_${dorm.site}_${dorm.buildingName}_${formatDong(dorm.dong)}-${formatRoomHo(dorm.roomHo)}_${safeSettlementYear}${safeSettlementMonth}.xlsx`;
+  const fileName = `정산_${displaySite(dorm.site)}_${dorm.buildingName}_${formatDong(dorm.dong)}-${formatRoomHo(dorm.roomHo)}_${safeSettlementYear}${safeSettlementMonth}.xlsx`;
   XLSX.writeFile(workbook, fileName);
 };
 
@@ -15167,10 +15202,9 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
 
   // 기숙사 카드 클릭 → 이 기숙사의 최신 청소보고서 상세/수정 열기(없으면 등록). 기존 등록/수정 버튼은 그대로 유지.
   const openCleaningReportForDorm = (dorm: Dorm) => {
-    const dormKey = matchDormKey(dorm.site, dorm.buildingName, dorm.dong, dorm.roomHo);
     const latest = pickLatestCleaningReport(
       cleaningReports.filter(
-        (r) => !r.isDeleted && !r.isPermanentDeleted && (r.dormId === dorm.id || matchDormKey(r.site, r.buildingName, r.dong, r.roomHo) === dormKey)
+        (r) => !r.isDeleted && !r.isPermanentDeleted && (r.dormId === dorm.id || isSameOperationalDormKey(r, dorm))
       )
     );
     if (latest) {
@@ -15450,10 +15484,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
       void appAlert("알림", "본인 기숙사 관련 내용만 조회 가능합니다.");
       return;
     }
-    const contract = dormContracts.find((c) =>
-      matchDormKey(c.site, c.buildingName, c.dong, c.roomHo) ===
-      matchDormKey(dorm.site, dorm.buildingName, dorm.dong, dorm.roomHo)
-    );
+    const contract = dormContracts.find((c) => isSameOperationalDormKey(c, dorm));
     if (currentUser?.role === "admin" && contract) {
       openDormContractEdit(contract);
       return;
@@ -15479,10 +15510,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
       const contractId = alertItem.id.replace(/^contract-status?-/, "");
       const contract = dormContracts.find((c) => c.id === contractId);
       const contractDorm = contract
-        ? dorms.find((d) =>
-            matchDormKey(d.site, d.buildingName, d.dong, d.roomHo) ===
-            matchDormKey(contract.site, contract.buildingName, contract.dong, contract.roomHo)
-          )
+        ? dorms.find((d) => isSameOperationalDormKey(d, contract))
         : undefined;
       if (!contractDorm || contractDorm.id !== currentUser.dormId) {
         void appAlert("알림", "본인 기숙사 관련 내용만 조회 가능합니다.");
@@ -16222,7 +16250,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
     scopedOperationalDorms.forEach((dorm) => {
       const dormItems = scopedInventory.filter((item) => item.dormId === dorm.id && !item.soldDate && !item.disposalDate && !["매각", "폐기"].includes(item.status));
       groups[dorm.id] = {
-        dormName: `${dorm.site} ${dorm.buildingName} ${dorm.dong}-${dorm.roomHo}`,
+        dormName: `${displaySite(dorm.site)} ${dorm.buildingName} ${dorm.dong}-${dorm.roomHo}`,
         itemCount: scopedInventory.filter((item) => item.dormId === dorm.id).length,
         totalAmount: scopedInventory.filter((item) => item.dormId === dorm.id).reduce((sum, item) => sum + item.purchaseAmount, 0),
         currentItems: dormItems.length,
@@ -17476,7 +17504,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                           title="계약 상세보기/수정"
                         >
                           <td className="px-3 py-4 font-semibold">{index + 1}</td>
-                          <td className="px-3 py-4">{d.site}</td>
+                          <td className="px-3 py-4">{displaySite(d.site)}</td>
                           <td className="px-3 py-4">{d.buildingName}</td>
                           <td className="px-3 py-4">{`${d.address} ${formatDong(d.dong)} ${formatRoomHo(d.roomHo)}`}</td>
                           <td className="px-3 py-4">{formatDateOnly(d.contractEnd || "") || "-"}</td>
@@ -19486,7 +19514,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                         </td>
                       )}
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{index + 1}</td>
-                      <td className="px-2 py-3 whitespace-nowrap text-xs">{c.site}</td>
+                      <td className="px-2 py-3 whitespace-nowrap text-xs">{displaySite(c.site)}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{c.gender}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs erp-col-address" title={c.address}>{c.address}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{c.buildingName}</td>
@@ -19777,7 +19805,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                         </td>
                       )}
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{index + 1}</td>
-                      <td className="px-2 py-3 whitespace-nowrap text-xs">{h.site}</td>
+                      <td className="px-2 py-3 whitespace-nowrap text-xs">{displaySite(h.site)}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{h.gender}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{h.name} {(!h.dormId || !h.buildingName || !h.address) && <span className="ml-1 rounded-full bg-orange-100 px-1 py-0.5 text-xs font-semibold text-orange-700">미배정</span>}</td>
                       <td className="px-2 py-3 whitespace-nowrap text-xs">{maskPhone(h.phone)}</td>
@@ -19964,7 +19992,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                       })()}
                     </div>
                     <div className="mb-3">
-                      <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">{d.site} · {d.gender}</div>
+                      <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">{displaySite(d.site)} · {d.gender}</div>
                       <div className="text-sm font-semibold">{d.buildingName}</div>
                       <div className="text-xs text-slate-500">{`${d.address} ${formatDong(d.dong)} ${formatRoomHo(d.roomHo)}`}</div>
                     </div>
@@ -20086,7 +20114,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                         );
                       })()}
                     </div>
-                    <div className="mb-2 text-[0.7rem] text-slate-500">{dorm.site} / {dorm.gender} · {formatDong(dorm.dong)} {formatRoomHo(dorm.roomHo)}</div>
+                    <div className="mb-2 text-[0.7rem] text-slate-500">{displaySite(dorm.site)} / {dorm.gender} · {formatDong(dorm.dong)} {formatRoomHo(dorm.roomHo)}</div>
                     <div className="mb-2 truncate text-[0.7rem] text-slate-500">담당자 {getDormManagerNameWithScore(dorm.id, "paren")}</div>
                     <div className="flex flex-wrap gap-1">
                       <span className={`${theme.darkMode ? "inline-flex items-center gap-0.5 rounded bg-slate-900 px-1.5 py-0.5 text-[0.65rem] font-medium" : "inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[0.65rem] font-medium"}`}>👥 {currentCount}/{dorm.capacity}명</span>
@@ -20541,7 +20569,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                             }`}
                           >
                             <div className="font-medium">{dorm.buildingName} {formatDong(dorm.dong)} {formatRoomHo(dorm.roomHo)} <span className="text-xs font-semibold text-slate-500">[{st}]</span></div>
-                            <div className="text-sm text-slate-500">{dorm.site} · {dorm.gender} · 정원 {dorm.capacity}명</div>
+                            <div className="text-sm text-slate-500">{displaySite(dorm.site)} · {dorm.gender} · 정원 {dorm.capacity}명</div>
                           </button>
                           );
                         })}
@@ -20725,13 +20753,13 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                   {expiringDormPg.pagedItems.map((d, idx) => (
                     <tr key={d.id} className={`${theme.darkMode ? "border-b border-slate-700 hover:bg-slate-950" : "border-b border-slate-100 hover:bg-slate-50"}`}>
                       <td className="px-3 py-3">{(expiringDormPg.page - 1) * expiringDormPg.pageSize + idx + 1}</td>
-                      <td className="px-3 py-3">{d.site}</td>
+                      <td className="px-3 py-3">{displaySite(d.site)}</td>
                       <td className="px-3 py-3">{d.buildingName}</td>
                       <td className="px-3 py-3">{`${d.address} ${formatDong(d.dong)} ${formatRoomHo(d.roomHo)}`}</td>
                       <td className="px-3 py-3">{formatDateOnly(d.contractEnd || "") || "-"}</td>
                       <td className="px-3 py-3">{daysDiff(d.contractEnd)}</td>
                       <td className="px-3 py-3">
-                        <button className="text-blue-600 text-sm" onClick={() => { const contract = dormContracts.find(c => matchDormKey(c.site, c.buildingName, c.dong, c.roomHo) === matchDormKey(d.site, d.buildingName, d.dong, d.roomHo)); if (contract) openDormContractEdit(contract); }}>수정</button>
+                        <button className="text-blue-600 text-sm" onClick={() => { const contract = dormContracts.find(c => isSameOperationalDormKey(c, d)); if (contract) openDormContractEdit(contract); }}>수정</button>
                       </td>
                     </tr>
                   ))}
@@ -21241,7 +21269,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                 <tbody>
                   {visibleSimulationRows.map((r) => (
                     <tr key={r.key} className={`${theme.darkMode ? "border-b border-slate-700 hover:bg-slate-950" : "border-b border-slate-100 hover:bg-slate-50"}`}>
-                      <td className="px-3 py-3 font-medium">{r.site} ({r.gender})</td>
+                      <td className="px-3 py-3 font-medium">{displaySite(r.site)} ({r.gender})</td>
                       <td className="px-3 py-3">{r.dormCount}</td>
                       <td className="px-3 py-3">{r.residentTo}</td>
                       <td className="px-3 py-3"><button type="button" onClick={() => openSimDetail("current", "현 거주자", r.site, r.gender)} className="font-semibold text-blue-600 underline-offset-2 hover:underline">{r.currentResidents}</button></td>
@@ -21482,7 +21510,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                           />
                         </td>
                         <td className="px-3 py-3 font-medium">{index + 1}</td>
-                        <td className="px-3 py-3">{i.site}</td>
+                        <td className="px-3 py-3">{displaySite(i.site)}</td>
                         <td className="px-3 py-3">{i.buildingName} {i.dong}-{i.roomHo}</td>
                         <td className="px-3 py-3">{getDormManagerDisplayName(i.dormId)}</td>
                         <td className="px-3 py-3 erp-col-date">{formatDateOnly(i.purchaseDate) || "-"}</td>
@@ -22040,7 +22068,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                               {detailDorms.map(({ dorm, revenue, inventoryCost, defectCost, manualCost, settlementAmount, dormOccupants }, idx) => (
                                 <tr key={dorm.id} className={idx % 2 === 0 ? "bg-white" : "bg-slate-50"}>
                                   <td className={`${theme.darkMode ? "px-3 py-2 font-medium text-slate-100" : "px-3 py-2 font-medium text-slate-900"}`}>{dorm.buildingName}</td>
-                                  <td className="px-3 py-2">{dorm.site}</td>
+                                  <td className="px-3 py-2">{displaySite(dorm.site)}</td>
                                   <td className="px-3 py-2">{dorm.gender}</td>
                                   <td className="px-3 py-2 text-right">{formatNumber(revenue)}원</td>
                                   <td className="px-3 py-2 text-right">{formatNumber(inventoryCost)}원</td>
@@ -22216,7 +22244,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                       {settlementManagementStats.filteredDorms.map(({ dorm, revenue, inventoryCost, defectCost, manualCost, settlementAmount, dormOccupants }, idx) => (
                         <tr key={dorm.id} className={idx % 2 === 0 ? "bg-white" : "bg-slate-50"}>
                           <td className={`${theme.darkMode ? "px-3 py-2 font-medium text-slate-100" : "px-3 py-2 font-medium text-slate-900"}`}>{dorm.buildingName}</td>
-                          <td className="px-3 py-2">{dorm.site}</td>
+                          <td className="px-3 py-2">{displaySite(dorm.site)}</td>
                           <td className="px-3 py-2">{dorm.gender}</td>
                           <td className="px-3 py-2 text-right">{formatNumber(revenue)}원</td>
                           <td className="px-3 py-2 text-right">{formatNumber(inventoryCost)}원</td>
@@ -22642,7 +22670,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                       );
                       return (
                         <tr key={dorm.id} className={`${theme.darkMode ? "border-b border-slate-700 hover:bg-slate-950" : "border-b border-slate-100 hover:bg-white"}`}>
-                          <td className="px-3 py-3">{dorm.site}</td>
+                          <td className="px-3 py-3">{displaySite(dorm.site)}</td>
                           <td className="px-3 py-3 font-medium">{dorm.buildingName}</td>
                           <td className="px-3 py-3">{dorm.dong}-{dorm.roomHo}</td>
                           <td className="px-3 py-3 text-center">
@@ -23194,7 +23222,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                       )
                       .map((dorm) => (
                         <li key={dorm.id} className={`rounded-2xl p-3 shadow-sm ${theme.darkMode ? "bg-slate-900" : "bg-white"}`}>
-                          <div className={`font-medium ${theme.darkMode ? "text-slate-100" : "text-slate-700"}`}>{dorm.site} {dorm.buildingName} {formatDong(dorm.dong)} {formatRoomHo(dorm.roomHo)}</div>
+                          <div className={`font-medium ${theme.darkMode ? "text-slate-100" : "text-slate-700"}`}>{displaySite(dorm.site)} {dorm.buildingName} {formatDong(dorm.dong)} {formatRoomHo(dorm.roomHo)}</div>
                           <div className={`text-xs ${theme.darkMode ? "text-slate-400" : "text-slate-500"}`}>만기 {formatDateOnly(dorm.contractEnd) || "-"} · 상태 {dorm.leaseStatus}</div>
                         </li>
                       ))}
@@ -23464,7 +23492,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                         className={`cursor-pointer ${isSelectedDorm ? (theme.darkMode ? "bg-blue-950/40 ring-1 ring-blue-500" : "bg-blue-50 ring-1 ring-blue-300") : ""} ${theme.darkMode ? "border-b border-slate-700 hover:bg-slate-950" : "border-b border-slate-100 hover:bg-slate-50"}`}
                       >
                         {!isMaintenanceReporter && <td className="px-3 py-3 whitespace-nowrap">{rowNo}</td>}
-                        {!isMaintenanceReporter && <td className="px-3 py-3 whitespace-nowrap">{dorm.site}</td>}
+                        {!isMaintenanceReporter && <td className="px-3 py-3 whitespace-nowrap">{displaySite(dorm.site)}</td>}
                         {!isMaintenanceReporter && <td className="px-3 py-3 whitespace-nowrap">{dorm.gender}</td>}
                         <td className="px-3 py-3 whitespace-nowrap overflow-hidden text-ellipsis max-w-[130px]">{dorm.buildingName}</td>
                         <td className="px-3 py-3 whitespace-nowrap overflow-hidden text-ellipsis max-w-[180px]">{dorm.address}</td>
@@ -27588,7 +27616,7 @@ const handleDefectRequestPhotos = async (files: FileList | null) => {
                   }));
                 }}
                 options={["", ...visibleDorms.map((d) => d.id)]}
-                displayOptions={["미선택", ...visibleDorms.map((d) => `${d.site} ${d.buildingName} ${formatDong(d.dong)}-${formatRoomHo(d.roomHo)} (${d.address})`)]}
+                displayOptions={["미선택", ...visibleDorms.map((d) => `${displaySite(d.site)} ${d.buildingName} ${formatDong(d.dong)}-${formatRoomHo(d.roomHo)} (${d.address})`)]}
               />
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 mt-4">
                 <Input label="도로명 주소" value={userForm.roadAddress || ""} onChange={(v) => setUserForm((f) => ({ ...f, roadAddress: v }))} readOnly />

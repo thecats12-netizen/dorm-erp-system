@@ -42,6 +42,17 @@ export const normRoomHo = (v: unknown): string => {
 // 건물명 정규화: 앞뒤/중복 공백 정리(괄호/특수문자 유지)
 export const normBuilding = (v: unknown): string => normText(v);
 
+// 청소관리/하자 화면의 운영 기숙사 매칭키(기존 App.matchDormKey 와 동일 규칙: trim+소문자, 동/호 접미사 제거).
+// null/undefined/비문자열 입력을 ""/String 으로 안전 변환 — 문자열 입력 결과는 기존과 완전히 동일.
+const keyPart = (v: unknown): string => (v == null ? "" : String(v));
+export const makeOperationalDormKey = (site: unknown, buildingName: unknown, dong: unknown, roomHo: unknown): string =>
+  `${keyPart(site).trim().toLowerCase()}|${keyPart(buildingName).trim().toLowerCase()}|${stripDongHoSuffix(dong).toLowerCase()}|${stripDongHoSuffix(roomHo).toLowerCase()}`;
+
+// 매칭키 유효성: 건물명이 비어 있으면 객실을 식별할 수 없으므로 "키 매칭" 대상에서 제외한다.
+// (null/빈값이 모두 "" 로 통합되어 "|||" === "|||" 처럼 서로 다른 기숙사·객실이 잘못 매칭되는 것을 방지)
+export const isMatchableOperationalDormKey = (buildingName: unknown): boolean =>
+  keyPart(buildingName).trim() !== "";
+
 // 기숙사 매칭키: site/buildingName/dong/roomHo 를 정규화 후 소문자·공백제거 기준으로 비교.
 // (성별은 키에 포함하지 않음 — 같은 물리적 호실의 성별은 고정이며, 한쪽 소스에 성별이 비거나
 //  표기가 달라도 매칭이 깨지지 않도록 의도적으로 제외. 정규화는 normSite/normBuilding 등과 동일.)
